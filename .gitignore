@@ -1,0 +1,10 @@
+# local settings (holds your speaker's Bluetooth address)
+config.json
+
+# generated at install / run time
+KugouBtLyrics.exe
+KgBtWinRt.dll
+silence.wav
+*.tmp
+cache/
+logs/

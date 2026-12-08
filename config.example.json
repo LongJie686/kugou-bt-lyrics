@@ -1,0 +1,7 @@
+{
+  "BluetoothAddress": "AA:BB:CC:DD:EE:FF",
+  "RequireBluetooth": true,
+  "LeadMs": 0,
+  "ShowTranslation": false,
+  "PollMs": 150
+}
