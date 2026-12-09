@@ -179,10 +179,10 @@ namespace KgBt
             }
             if (reader.Locked)
             {
-                pos = reader.Read();
-                if (double.IsNaN(pos) || pos < 0 || pos > MaxSec())
+                pos = reader.Read(MaxSec());
+                if (double.IsNaN(pos))
                 {
-                    Log.W("position lost (value=" + pos + "), rescanning");
+                    Log.W("position lost (no plausible clock left), rescanning");
                     reader.Unlock(); nextScan = now; pos = double.NaN;
                 }
             }

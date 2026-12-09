@@ -295,15 +295,25 @@ namespace KgBt
 #pragma warning disable 0649
         [StructLayout(LayoutKind.Sequential)]
         public struct MBI { public IntPtr BaseAddress; public IntPtr AllocationBase; public uint AllocationProtect; public uint A1; public IntPtr RegionSize; public uint State; public uint Protect; public uint Type; public uint A2; }
-        sealed class Cand { public long Addr; public string Kind; }
+        internal sealed class Cand { public long Addr; public string Kind; }
         sealed class Region { public long Base; public int Size; }
 #pragma warning restore 0649
+        // One locked address. Everything but Addr/Kind is Read thread state (Stopwatch ticks, 0 = never).
+        internal sealed class Member { public long Addr; public string Kind; public double Last = double.NaN; public long Changed, JumpedAt, BadSince; }
+
+        const double JumpSec = 1.0;      // a step this far off wall time is a seek or a song change
+        const double SettleSec = 1.0;    // the members of one clock finish jumping within this
+        const double MaxSettleSec = 3.0; // members that keep jumping (garbage) do not hold the decision off longer
+        const double SameJumpSec = 0.5;  // jumps this close belong to one event
+        const double StoppedSec = 2.0;   // a member silent this long while the rest runs belongs to a freed object
+        const double BadSec = 0.5;       // a member reading garbage this long is gone
 
         readonly object gate = new object();
         volatile bool disposed;
         IntPtr h;
-        long addr;
-        string kind;
+        List<Member> members;            // the locked clock group: Scan swaps in a new list, Read prunes it
+        List<Member> readSet;            // Read thread state from here down
+        long lastReadTick, lastJumpTick, settleStart, runningSince;
         public readonly int Pid;
 
         public PosReader(int pid)
@@ -314,15 +324,147 @@ namespace KgBt
         }
 
         public bool Opened { get { return h != IntPtr.Zero; } }
-        public bool Locked { get { lock (gate) return addr != 0; } }
-        public string Where { get { lock (gate) return addr == 0 ? "-" : addr.ToString("X") + "/" + kind; } }
-        public void Unlock() { lock (gate) { addr = 0; kind = null; } }
-
-        public double Read()
+        public bool Locked { get { lock (gate) return members != null && members.Count > 0; } }
+        public string Where
         {
-            long a; string k;
-            lock (gate) { a = addr; k = kind; }
-            return a == 0 ? double.NaN : ReadAt(a, k);
+            get
+            {
+                lock (gate)
+                {
+                    if (members == null || members.Count == 0) return "-";
+                    return members.Count + "x " + members[0].Addr.ToString("X") + "/" + members[0].Kind;
+                }
+            }
+        }
+        public void Unlock() { lock (gate) members = null; }
+        internal void LockGroup(List<Member> group) { lock (gate) members = group; }
+
+        // Returns the median of the locked group, or NaN once nothing plausible is left.
+        // KuGou keeps two clocks that read the same while a song plays from its start: the song position and the time
+        // since playback started. A seek moves only the first, so after a jump settles only the members that jumped stay.
+        // A song change resets both, which keeps them all. Members of freed per-song objects read garbage or stop
+        // while the rest runs on; they are dropped too.
+        public double Read(double maxSec)
+        {
+            List<Member> set;
+            lock (gate) set = members;
+            if (set == null || set.Count == 0) return double.NaN;
+            long now = Stopwatch.GetTimestamp();
+            double freq = Stopwatch.Frequency;
+            if (set != readSet) { readSet = set; lastReadTick = 0; lastJumpTick = 0; settleStart = 0; runningSince = 0; }
+            double dt = lastReadTick == 0 ? double.NaN : (now - lastReadTick) / freq;
+            lastReadTick = now;
+            if (double.IsNaN(dt) || dt > 1.0) runningSince = 0; // after a gap in reads, give every member time to move again
+
+            var live = new List<Member>(set.Count);
+            var shaky = new List<Member>(); // reading garbage for less than BadSec: kept, not used
+            foreach (var m in set)
+            {
+                double v = ReadAt(m.Addr, m.Kind);
+                if (double.IsNaN(v) || v < 0 || v > maxSec)
+                {
+                    if (m.BadSince == 0) m.BadSince = now;
+                    if ((now - m.BadSince) / freq < BadSec) shaky.Add(m);
+                    m.JumpedAt = 0; // not part of the next decision
+                    continue;
+                }
+                m.BadSince = 0;
+                if (double.IsNaN(m.Last) || double.IsNaN(dt)) m.Changed = now;
+                else
+                {
+                    double d = v - m.Last;
+                    if (Math.Abs(d - dt) > JumpSec && Math.Abs(d) > JumpSec)
+                    {
+                        m.JumpedAt = now; lastJumpTick = now;
+                        if (settleStart == 0) settleStart = now;
+                    }
+                    if (Math.Abs(d) > 0.0005) m.Changed = now;
+                }
+                m.Last = v;
+                live.Add(m);
+            }
+            bool settling = settleStart != 0;
+            if (settling && ((now - lastJumpTick) / freq > SettleSec || (now - settleStart) / freq > MaxSettleSec))
+            {
+                live = KeepJumped(live, now, freq);
+                lastJumpTick = 0; settleStart = 0; settling = false;
+            }
+            if (!settling) live = DropStopped(live, now, freq);
+            var kept = live;
+            if (shaky.Count > 0) { kept = new List<Member>(live); kept.AddRange(shaky); }
+            if (kept.Count != set.Count) // members are only ever removed, so a new count means a new list
+            {
+                lock (gate) { if (members == set) members = kept; }
+                readSet = kept;
+            }
+            if (live.Count == 0) return double.NaN;
+            // While a jump settles, follow the members that already jumped once they look like a clock, not a stray.
+            var all = new List<double>(live.Count);
+            var jumped = new List<double>();
+            foreach (var m in live) { all.Add(m.Last); if (m.JumpedAt != 0) jumped.Add(m.Last); }
+            var vals = settling && jumped.Count >= 3 && jumped.Count * 4 >= live.Count ? jumped : all;
+            vals.Sort();
+            return vals[vals.Count / 2];
+        }
+
+        // After a jump: keep the value group that took part in the latest jump. A seek moves only the song position;
+        // a song change moves every clock (copies of freed objects stop and are a smaller group). A group counts when
+        // it has 3 or more members, most of which jumped; its jump time is their median. Groups jumping within
+        // SameJumpSec of the latest one tie and the larger wins, so a song change shortly before a seek, or a stray,
+        // never decides. Without such a group keep the largest one.
+        static List<Member> KeepJumped(List<Member> live, long now, double freq)
+        {
+            var groups = GroupByValue(live);
+            var times = new long[groups.Count];
+            long latest = 0;
+            List<Member> biggest = null;
+            for (int i = 0; i < groups.Count; i++)
+            {
+                var g = groups[i];
+                if (biggest == null || g.Count > biggest.Count) biggest = g;
+                var t = new List<long>();
+                foreach (var m in g) if (m.JumpedAt != 0) t.Add(m.JumpedAt);
+                if (g.Count < 3 || t.Count * 2 < g.Count) continue;
+                t.Sort();
+                times[i] = t[t.Count / 2];
+                if (times[i] > latest) latest = times[i];
+            }
+            List<Member> keep = null;
+            for (int i = 0; i < groups.Count; i++)
+                if (times[i] != 0 && (latest - times[i]) / freq <= SameJumpSec && (keep == null || groups[i].Count > keep.Count)) keep = groups[i];
+            if (keep == null) keep = biggest ?? new List<Member>();
+            int runningDropped = 0;
+            foreach (var m in live)
+                if (!keep.Contains(m) && m.JumpedAt == 0 && (now - m.Changed) / freq < 0.5) runningDropped++;
+            if (runningDropped > 0)
+                Log.W(string.Format("seek: following {0} clocks at {1:F1}s, dropped {2} that kept running", keep.Count, keep.Count > 0 ? keep[0].Last : double.NaN, runningDropped));
+            foreach (var m in live) m.JumpedAt = 0;
+            return keep;
+        }
+
+        List<Member> DropStopped(List<Member> live, long now, double freq)
+        {
+            long newest = 0;
+            foreach (var m in live) if (m.Changed > newest) newest = m.Changed;
+            if (live.Count == 0 || (now - newest) / freq > 0.5) { runningSince = 0; return live; } // paused
+            if (runningSince == 0) runningSince = now;
+            if ((now - runningSince) / freq < StoppedSec) return live; // just resumed: give every member time to move
+            var keep = new List<Member>(live.Count);
+            foreach (var m in live) if ((now - m.Changed) / freq <= StoppedSec) keep.Add(m);
+            return keep;
+        }
+
+        static List<List<Member>> GroupByValue(List<Member> list)
+        {
+            var sorted = new List<Member>(list);
+            sorted.Sort((x, y) => x.Last.CompareTo(y.Last));
+            var groups = new List<List<Member>>();
+            foreach (var m in sorted)
+            {
+                if (groups.Count == 0 || m.Last - groups[groups.Count - 1][0].Last > 0.35) groups.Add(new List<Member>());
+                groups[groups.Count - 1].Add(m);
+            }
+            return groups;
         }
 
         double ReadAt(long a, string k)
@@ -433,40 +575,87 @@ namespace KgBt
                 if (clusters.Count == 0 || kv.Key - clusters[clusters.Count - 1][0].Key > 0.35) clusters.Add(new List<KeyValuePair<double, Cand>>());
                 clusters[clusters.Count - 1].Add(kv);
             }
-            // KuGou keeps several clocks a fraction of a second apart: the decoder runs ahead and is rebuilt per song,
-            // the output clock lags and lives for the whole process. Take the lowest of the well-populated clusters,
-            // restricted to the expected position when a song change was observed.
-            double expectedNow = expectedSec >= 0 ? expectedSec + sw.Elapsed.TotalSeconds : -1; // the scan itself takes ~5 s
+            // Restricted to the expected position when a song change was observed; the scan itself takes ~5 s.
+            double expectedNow = expectedSec >= 0 ? expectedSec + sw.Elapsed.TotalSeconds : -1;
             var pick = PickCluster(clusters, expectedNow);
             if (pick == null && expectedNow >= 0) pick = PickCluster(clusters, -1);
             var detail = new StringBuilder();
             detail.Append("regions=" + regs.Count + " MB=" + (total >> 20) + " phase1=" + phase1 + " survivors=" + surv.Count + " clusters=");
             int shown = 0;
-            foreach (var cl in clusters) { if (shown++ < 6) detail.Append(string.Format("[{0:F2}s x{1}]", cl[0].Key, cl.Count)); }
+            foreach (var cl in clusters)
+                if (shown++ < 8) detail.Append(string.Format("[{0:F2}s x{1}{2}]", cl[0].Key, cl.Count, HasPerSongCopies(cl) ? "*" : ""));
             if (pick != null && pick.Count >= 1)
             {
-                KeyValuePair<double, Cand> best = pick[0];
-                foreach (var kv in pick)
-                    if (KindRank(kv.Value.Kind) < KindRank(best.Value.Kind) || (KindRank(kv.Value.Kind) == KindRank(best.Value.Kind) && kv.Value.Addr < best.Value.Addr)) best = kv;
-                lock (gate) { addr = best.Value.Addr; kind = best.Value.Kind; }
-                res.Found = true; res.Addr = best.Value.Addr; res.Kind = best.Value.Kind; res.Value = best.Key;
-                detail.Append(" pick=" + best.Value.Addr.ToString("X") + "/" + best.Value.Kind + string.Format(" {0:F2}s", best.Key));
+                // Lock the whole cluster: Read sorts the song position from the time-since-start clock at the first seek.
+                var ordered = new List<KeyValuePair<double, Cand>>(pick);
+                ordered.Sort((x, y) =>
+                {
+                    int r = KindRank(x.Value.Kind).CompareTo(KindRank(y.Value.Kind));
+                    return r != 0 ? r : x.Value.Addr.CompareTo(y.Value.Addr);
+                });
+                var group = new List<Member>();
+                var seen = new HashSet<long>();
+                foreach (var kv in ordered)
+                    if (seen.Add(kv.Value.Addr)) group.Add(new Member { Addr = kv.Value.Addr, Kind = kv.Value.Kind });
+                LockGroup(group);
+                res.Found = true; res.Addr = group[0].Addr; res.Kind = group[0].Kind; res.Value = pick[0].Key;
+                detail.Append(" pick=" + group.Count + "x " + group[0].Addr.ToString("X") + "/" + group[0].Kind + string.Format(" {0:F2}s", pick[0].Key));
             }
             detail.Append(" ms=" + sw.ElapsedMilliseconds);
             res.Detail = detail.ToString();
             return res;
         }
 
-        static List<KeyValuePair<double, Cand>> PickCluster(List<List<KeyValuePair<double, Cand>>> clusters, double expectedSec)
+        // Clusters are sorted by value ascending. Observed in KuGou 20.0.90:
+        // - song position (i64 100ns + i32 ms copies): follows seeks, resumes where KuGou stopped last time;
+        // - time since playback started: ignores seeks, starts at 0 on a resume, has per-song f64 s / i64 ms copies;
+        // - decoder (mostly i64 100ns): runs 0.3-0.7 s ahead of those and restarts on every seek and song;
+        // - read-ahead buffers (i32 ms, a few copies): several seconds ahead.
+        // From a song's start the first two read the same and form one cluster. When they differ, pick the position.
+        internal static List<KeyValuePair<double, Cand>> PickCluster(List<List<KeyValuePair<double, Cand>>> clusters, double expectedSec)
         {
+            var pool = new List<List<KeyValuePair<double, Cand>>>();
             int maxCount = 0;
             foreach (var cl in clusters)
-                if ((expectedSec < 0 || Math.Abs(cl[0].Key - expectedSec) <= 6) && cl.Count > maxCount) maxCount = cl.Count;
+                if (expectedSec < 0 || Math.Abs(cl[0].Key - expectedSec) <= 6) { pool.Add(cl); if (cl.Count > maxCount) maxCount = cl.Count; }
             if (maxCount < 3) return null; // the real clock is replicated many times; lone counters are other timers
             int floor = Math.Max(3, maxCount / 4);
-            foreach (var cl in clusters) // clusters are sorted by value ascending
-                if ((expectedSec < 0 || Math.Abs(cl[0].Key - expectedSec) <= 6) && cl.Count >= floor) return cl;
-            return null;
+            // Well-populated clusters within 1.5 s of each other are stages of one clock (output, decoder ahead of it).
+            // In each such family the lowest cluster is the output; the decoder never runs behind it.
+            var families = new List<Family>();
+            Family cur = null;
+            double prev = double.NegativeInfinity;
+            foreach (var cl in pool)
+            {
+                if (cl.Count < floor || CountKind(cl, "i64hns") < 3) continue; // read-ahead buffers have no 100 ns copies
+                if (cur == null || cl[0].Key - prev > 1.5) { cur = new Family { Output = cl }; families.Add(cur); }
+                if (HasPerSongCopies(cl)) cur.PerSongCopies = true;
+                prev = cl[0].Key;
+            }
+            // Two families mean the position and the time-since-start clock differ: take the one without per-song
+            // copies, then the higher one (a resume puts the position ahead).
+            Family best = null;
+            foreach (var f in families)
+            {
+                if (best == null) { best = f; continue; }
+                if (f.PerSongCopies != best.PerSongCopies ? !f.PerSongCopies : f.Output[0].Key > best.Output[0].Key) best = f;
+            }
+            return best == null ? null : best.Output;
+        }
+
+        sealed class Family { public List<KeyValuePair<double, Cand>> Output; public bool PerSongCopies; }
+
+        static int CountKind(List<KeyValuePair<double, Cand>> cl, string kind)
+        {
+            int n = 0;
+            foreach (var kv in cl) if (kv.Value.Kind == kind) n++;
+            return n;
+        }
+
+        static bool HasPerSongCopies(List<KeyValuePair<double, Cand>> cl)
+        {
+            foreach (var kv in cl) if (kv.Value.Kind == "f64s" || kv.Value.Kind == "i64ms") return true;
+            return false;
         }
 
         static void Compare(byte[] a, byte[] b, long baseAddr, double dt, double maxSec, List<Cand> cands)
