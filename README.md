@@ -15,6 +15,7 @@
 - **蓝牙联动**：指定音箱连上才开始工作，断开即关闭会话。
 - **音箱按键**：音箱上的播放/暂停（以及音箱支持的切歌键）会转成媒体键交给酷狗。
 - **后台运行**：登录后自动启动，无窗口；进程异常退出会自动重启。
+- **蓝牙服务看门狗**（可选，需管理员安装）：Windows 中负责 AVRCP 的 AVCTP 服务（`BthAvctpSvc`）偶尔会卡死。这时电脑上看一切正常，音箱却收不到标题。看门狗在登录时和之后每 5 分钟检查一次，发现卡死就重启该服务。
 
 ## 环境要求
 
@@ -36,7 +37,14 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1
 
 安装脚本会编译后台启动器 `KugouBtLyrics.exe`，注册登录时运行的计划任务 `KugouBtLyrics` 并立即启动。若提示拒绝访问，请以管理员身份运行同一账户的 PowerShell 再试。
 
-卸载（删除计划任务）：
+以管理员身份运行时，还会注册看门狗任务 `KugouBtLyrics-AvctpWatchdog`：把 `AvctpWatchdog.ps1` 复制到 `C:\Program Files\KugouBtLyrics`，以 SYSTEM 身份运行。脚本放在只有管理员能改的目录，是为了防止普通用户借它提权。看门狗判定卡死的条件：
+
+- 服务所在进程的线程数超过 100（正常约 20）；
+- 或服务停在「正在停止 / 正在启动」超过 10 秒。
+
+处理方式是先正常停止服务。停不下来时，如果该进程只承载这一个服务，就结束进程后重新启动服务。重启后 30 分钟内不会再次重启。
+
+卸载（删除计划任务，以管理员运行时连同看门狗一起删除）：
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1 -Uninstall
@@ -74,6 +82,7 @@ Stop-ScheduledTask -TaskName KugouBtLyrics; Start-ScheduledTask -TaskName KugouB
 | `cache\` | 从接口下载的歌词缓存 |
 | `KgBtWinRt.dll` | 首次运行时编译的 WinRT 事件辅助库 |
 | `silence.wav` | 静音音频，用于维持媒体会话 |
+| `C:\Program Files\KugouBtLyrics\avctp-watchdog.log` | 看门狗日志，只在发现卡死或出错时写入 |
 
 ## 工作原理
 
@@ -88,6 +97,7 @@ Stop-ScheduledTask -TaskName KugouBtLyrics; Start-ScheduledTask -TaskName KugouB
 - 音箱按键靠模拟媒体键转给酷狗。锁屏时，或远程控制软件的窗口在前台时（按键会被转发到远端电脑），按键到不了本机酷狗。
 - 进度定位依赖酷狗的内存布局。酷狗更新后如果定位失败，日志中会出现 `scan no match`。
 - 只支持酷狗音乐 PC 版。
+- 若日志显示会话已打开、歌词在更新，音箱却只显示自己的时钟等画面，多半是 AVCTP 服务卡死了：服务所在进程线程数异常多，重启时停在「正在停止」。没装看门狗时，可以管理员身份结束该服务的进程，再启动 `BthAvctpSvc`。开着「快速启动」时，关机不会重启系统服务，卡死会一直带到下次开机，只有「重启」才会清掉。
 
 ## 声明
 
